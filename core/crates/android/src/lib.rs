@@ -137,13 +137,24 @@ impl AndroidDevice {
         Ok(stdout)
     }
 
+    /// Raw screencap (no PNG encoding on the phone, about twice as fast),
+    /// falling back to PNG if the raw format is not RGBA.
+    fn screenshot(&self) -> Result<md_device::DynamicImage> {
+        let raw = self.exec_out(&["screencap"])?;
+        if let Some(img) = decode_raw_screencap(&raw) {
+            return Ok(img);
+        }
+        let png = self.exec_out(&["screencap", "-p"])?;
+        md_device::image::load_from_memory(&png).context("decoding screencap PNG")
+    }
+
     fn dump_ui(&self) -> Result<String> {
         let mut last = String::new();
         for attempt in 0..3 {
             let out = self.exec_out(&[
                 "sh",
                 "-c",
-                "uiautomator dump /sdcard/mobiledive-ui.xml 2>&1 | grep -i error; cat /sdcard/mobiledive-ui.xml 2>/dev/null; rm -f /sdcard/mobiledive-ui.xml",
+                "rm -f /sdcard/mobiledive-ui.xml; timeout 4 uiautomator dump /sdcard/mobiledive-ui.xml 2>&1 | grep -i error || [ -s /sdcard/mobiledive-ui.xml ] || echo 'ERROR: could not get idle state (timed out)'; cat /sdcard/mobiledive-ui.xml 2>/dev/null; rm -f /sdcard/mobiledive-ui.xml",
             ])?;
             let text = String::from_utf8_lossy(&out).to_string();
             if text.contains("<hierarchy") {
@@ -170,12 +181,18 @@ impl Device for AndroidDevice {
         // coordinates, so take the size from each screenshot and retry if the
         // phone turned between the two captures.
         for _ in 0..3 {
-            let png = self.exec_out(&["screencap", "-p"])?;
-            let screenshot = md_device::image::load_from_memory(&png).context("decoding screencap PNG")?;
+            // The screenshot and the UI dump run at the same time: the dump is
+            // the slow half (it waits for the screen to settle).
+            let (shot, dump) = std::thread::scope(|sc| {
+                let dump = sc.spawn(|| self.dump_ui());
+                let shot = self.screenshot();
+                (shot, dump.join().unwrap_or_else(|_| Err(anyhow!("UI dump thread panicked"))))
+            });
+            let screenshot = shot?;
             // A screen that never settles (animations, live counters) makes
             // uiautomator refuse to dump it. Carry on with the screenshot alone:
             // the model can still act by pixel position.
-            let xml = match self.dump_ui() {
+            let xml = match dump {
                 Ok(xml) => xml,
                 Err(e) if e.to_string().contains("idle state") => {
                     eprintln!("note: the screen never settled, so it has no element list ({e})");
@@ -283,6 +300,20 @@ fn parse_wm_size(out: &str) -> Option<(f64, f64)> {
         .or_else(|| out.lines().find(|l| l.contains("Physical size")))?;
     let (w, h) = line.rsplit(' ').next()?.trim().split_once('x')?;
     Some((w.parse().ok()?, h.parse().ok()?))
+}
+
+/// Decode `screencap` raw output: little-endian width, height, format
+/// (1 = RGBA_8888) and, on Android 9+, a colour space word, then pixels.
+fn decode_raw_screencap(raw: &[u8]) -> Option<md_device::DynamicImage> {
+    let word = |i: usize| raw.get(i * 4..i * 4 + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let (w, h, format) = (word(0)?, word(1)?, word(2)?);
+    let pixels = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    if format != 1 || w == 0 || h == 0 {
+        return None;
+    }
+    let header = [16, 12].into_iter().find(|hdr| raw.len() == hdr + pixels)?;
+    let img = md_device::image::RgbaImage::from_raw(w, h, raw[header..].to_vec())?;
+    Some(md_device::DynamicImage::ImageRgba8(img))
 }
 
 /// The package of the focused window in `dumpsys window` output.
@@ -470,6 +501,20 @@ mod tests {
         let pw = &els[3];
         assert!(pw.password && pw.focused);
         assert_eq!(pw.value, None, "password text must never be exposed");
+    }
+
+    #[test]
+    fn decodes_raw_screencap() {
+        let mut raw = Vec::new();
+        for v in [2u32, 1, 1, 0] {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        raw.extend_from_slice(&[255, 0, 0, 255, 0, 0, 255, 255]);
+        let img = decode_raw_screencap(&raw).unwrap().to_rgba8();
+        assert_eq!((img.width(), img.height()), (2, 1));
+        assert_eq!(img.get_pixel(1, 0).0, [0, 0, 255, 255]);
+        raw[8] = 5; // not RGBA_8888
+        assert!(decode_raw_screencap(&raw).is_none());
     }
 
     #[test]
