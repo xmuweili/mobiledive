@@ -11,10 +11,11 @@ command grammar (`lines`) and the safety gate (`gate`), kept in parity with Pyth
 ## Decision
 
 Build `mobiledive-core` in Rust, starting from those MIT crates, extended with a
-planner loop and provider adapters, and expose it to Kotlin and Swift via uniffi.
+planner loop, provider adapters and device drivers. It runs on the host (CLI, MCP
+server) and can be embedded in the Android app via uniffi for on-phone mode.
 
 ## Consequences
 
-- One implementation of the safety gate and grammar on both platforms.
+- One implementation of the agent loop, safety gate and grammar for both platforms.
 - We must port the planner loop and providers from Python ourselves.
-- Phase 0 can skip this by talking to an unmodified Freefall brain over the LAN.
+- Early on, the Freefall Python brain can stand in for the planner while drivers are built.

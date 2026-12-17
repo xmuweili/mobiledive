@@ -1,178 +1,183 @@
-# mobiledive architecture (draft v0.1)
+# mobiledive architecture (draft v0.2)
 
-mobiledive is an open-source voice and screen agent for phones: you talk, it looks
-at the screen and helps — by pointing, explaining, or (where the OS allows) tapping
-and typing for you. It is derived from the design of
-[Freefall](https://github.com/walidboulanouar/freefall) (MIT), the open-source
-desktop agent, and aims to stay wire-compatible with its protocol.
+mobiledive is an open-source agent that **operates phones — Android and iOS**. You
+tell it what you want, by voice or text; it looks at the phone's screen and UI tree,
+plans, and taps, swipes and types until the task is done, asking before anything risky.
+
+It is derived from the design of [Freefall](https://github.com/walidboulanouar/freefall)
+(MIT), the open-source desktop voice and screen agent, and reuses its protocol,
+command grammar and safety gate.
 
 Status: design only. Nothing here is built yet. Open questions are at the end.
 
 ---
 
-## 1. What we learned from Freefall
+## 1. The one hard constraint
 
-Freefall (v0.3.0) splits into two halves that talk over one WebSocket:
+**iOS does not let any app on the phone read or control other apps.** There is no
+public API for it, and an app that tries will not ship. So an agent that operates an
+iPhone must drive it **from outside the phone**, the way UI-testing tools do.
 
-| Half | Freefall today | Role |
+Apple's own documented way to do that is **XCUITest**. The open-source
+[WebDriverAgent](https://github.com/appium/WebDriverAgent) (BSD-3, maintained by
+Appium) runs as an XCUITest on a real iPhone and exposes an HTTP API for:
+screenshot, accessibility tree, tap, swipe, type, press Home, launch an app by bundle id.
+
+Android offers the same from outside via **ADB + UIAutomator2** (developer tools
+the user enables), and additionally allows on-phone control via `AccessibilityService`.
+
+That gives one design that treats both platforms the same:
+
+> **The agent runs on a host (a computer), and drives one or more phones through a
+> device driver.** Android can later also run the agent entirely on the phone.
+
+| | Android | iOS |
 |---|---|---|
-| **Brain** | Python, `src/freefall/` (~30k lines); partial Rust port in `clients/brain/{gate,lines}` | Speech-to-text, planner model loop, fast "decider" model, command grammar, safety gate, provider adapters (OpenAI, Anthropic, Gemini, OpenRouter, local) |
-| **Client** | Swift (macOS), Rust (Windows, Linux) on a shared Rust `clients/core` | Screen capture, accessibility tree, input injection, mic, overlay, confirmations |
-
-Key properties worth keeping:
-
-- **Protocol v1** (`protocol/freefall-protocol.v1.json`): JSON envelopes
-  `{type, id, session, ts, data}` plus binary frames (JPEG screen, PCM16 24 kHz audio).
-  Commands are text lines: `click 640 360`, `press #2`, `type #7 "hi"`, where `#N`
-  refers to the numbered accessibility element table.
-- **Gate before every action**: hard-deny → always-confirm (send/delete/pay) →
-  model risk score → risky-label floor. Malformed answers ask instead of acting.
-- **Modes**: `dry-run` (default), `guide`, `background`, `drive`.
-- **Privacy**: password fields blacked out before encoding; keys never on disk;
-  no telemetry; disclosure before the first frame.
-- **Owner proof**: brain and client share a 32-byte token and prove it with
-  HMAC-SHA256, so a stray local process can't hijack the session.
-
-What does **not** carry to phones: Esc-twice kill switch, keyboard chords,
-CGEvent/SendInput, spawning the brain as a subprocess (impossible on iOS), and
-`platform` ∈ `macos|windows|linux`.
-
-We also studied [colonelpanic8/freefall](https://github.com/colonelpanic8/freefall),
-which has a working Android app. We learn from its mechanics (WebRTC media, overlay,
-virtual display) but **do not follow its approach**: it relies on Shizuku/ADB and
-hidden Android APIs, and it talks to an undocumented OpenAI endpoint while presenting
-itself as the official macOS client. mobiledive only uses documented, public APIs and
-the user's own API keys or local models.
+| Driver from a host | ADB + UIAutomator2 server | WebDriverAgent (XCUITest) over USB or Wi-Fi |
+| Screen | `screencap` / UIAutomator2 screenshot | WDA `/screenshot` |
+| UI tree | UIAutomator2 hierarchy dump | WDA `/source` (XCUIElement tree) |
+| Input | tap, swipe, text, keyevents, app start | tap, swipe, type, Home, app launch/activate |
+| Phone setup | Developer options → USB / wireless debugging | Developer Mode on; WDA signed with the user's Apple developer account; trust the computer |
+| Host needs | Any OS with `adb` | A Mac with Xcode to build and sign WDA (after that, other OSes can drive it) |
+| On-phone only (no computer) | Possible later: `AccessibilityService` | **Not possible** |
 
 ---
 
-## 2. Platform reality
+## 2. What we reuse from Freefall
 
-| Capability | Android | iOS |
-|---|---|---|
-| See the screen | MediaProjection, or `AccessibilityService.takeScreenshot()` (API 30+) | Only a user-started ReplayKit broadcast extension (≈50 MB memory cap) |
-| Read other apps' UI tree | `AccessibilityService` → `AccessibilityNodeInfo` (maps well to `ax.elements`) | Not possible |
-| Act in other apps | `AccessibilityService`: `performAction`, `dispatchGesture` | Not possible |
-| Overlay over other apps | `TYPE_ACCESSIBILITY_OVERLAY` (no extra permission when we are an AccessibilityService) | Not possible; Live Activity / Dynamic Island for status only |
-| Mic + on-device STT | `SpeechRecognizer`, or Whisper/Parakeet via ONNX | `SFSpeechRecognizer` (on-device), or Whisper via Core ML |
-| Kill switch | Notification "Stop", overlay stop button, volume-down ×2 (key filtering) | Stop button in app, Live Activity, end broadcast |
+Freefall splits into a **brain** (Python; partial Rust port) and a **client** that
+captures the screen and posts input, talking over one WebSocket with protocol v1.
 
-So the product is two different shapes:
+| Freefall piece | Use in mobiledive |
+|---|---|
+| Protocol v1 (`protocol/freefall-protocol.v1.json`) | Keep, add `platform: android\|ios` and touch verbs |
+| Command grammar (`clients/brain/lines`, Rust) | Keep, add `tap`, `long_press`, `swipe`, `back`, `home`, `launch` |
+| Safety gate (`clients/brain/gate`, Rust) | Keep, add mobile risks (pay, send, install, permission dialogs) |
+| Backend traits `Capture` / `Accessibility` / `Input` (`clients/core/src/backend.rs`) | Each phone driver implements these |
+| Owner proof (HMAC over a shared token) | Keep for host ↔ companion-app links |
+| Planner loop, providers, decider (Python `brain/`, `providers/`, `decide/`) | Port to Rust, or run the Freefall brain unchanged in Phase 0 |
 
-- **Android — full agent**: guide, background (act through accessibility actions) and
-  drive (gestures) modes.
-- **iOS — guide agent**: share your screen, ask by voice, get spoken answers and
-  pointers drawn on the next frame in-app; act only inside surfaces we own (an
-  in-app browser, App Intents / Shortcuts, URL schemes).
+We do **not** follow colonelpanic8/freefall's Android approach (hidden APIs via
+Shizuku, an undocumented model endpoint reached by impersonating another client).
+See [decision 0001](decisions/0001-public-apis-only.md).
 
 ---
 
 ## 3. System overview
 
 ```
-┌──────────────────────────── phone ─────────────────────────────┐
-│  Android app (Kotlin/Compose)        iOS app (SwiftUI)         │
-│  ├─ AgentAccessibilityService        ├─ Broadcast extension    │
-│  ├─ Overlay (ink + HUD + stop)       ├─ Live Activity          │
-│  ├─ Mic / VAD                        ├─ Mic / VAD              │
-│  └─ Platform adapters ──┐            └─ Platform adapters ─┐   │
-│                         ▼                                  ▼   │
-│              ┌──────── mobiledive-core (Rust, uniffi) ───────┐ │
-│              │ protocol v1 types · owner proof · session     │ │
-│              │ command grammar (lines) · safety gate         │ │
-│              │ planner loop · provider adapters (HTTPS)      │ │
-│              └───────────────┬───────────────────────────────┘ │
-└──────────────────────────────┼─────────────────────────────────┘
-                               │ HTTPS, user's own key
-           ┌───────────────────┴──────────────────┐
-           ▼                                      ▼
-   Model APIs (OpenAI, Anthropic,        Optional: Freefall brain on the
-   Gemini, OpenRouter, local LAN)        user's own computer (wss + owner proof)
+┌──────────────────────────── host (Mac / Linux / Windows) ─────────────────────────┐
+│                                                                                   │
+│  mobiledive-core (Rust)                                                           │
+│  ├─ planner loop ──► gate ──► dispatcher ─────────┬───────────────┐               │
+│  ├─ providers (OpenAI, Anthropic, Gemini,         │               │               │
+│  │   OpenRouter, local) — user's own key          ▼               ▼               │
+│  ├─ decider (risk, step_done, target)      AndroidDriver      IosDriver           │
+│  ├─ protocol v1 + lines grammar            (adb + UIA2)       (WDA HTTP)          │
+│  └─ session / owner proof                         │               │               │
+│                                                   │ USB / Wi-Fi   │ USB / Wi-Fi   │
+│  Front ends: CLI · desktop UI · MCP server        │               │               │
+└───────────────────────────────────────────────────┼───────────────┼───────────────┘
+                                                    ▼               ▼
+                                              ┌──────────┐    ┌──────────┐
+                                              │ Android  │    │ iPhone   │
+                                              │ + compa- │    │ + WDA    │
+                                              │ nion app │    │ + compa- │
+                                              └──────────┘    │ nion app │
+                                                              └──────────┘
 ```
 
-### 3.1 mobiledive-core (Rust, shared)
+### 3.1 mobiledive-core (Rust)
 
-One Rust library compiled for Android (`.so` via JNI) and iOS (`.xcframework`), with
-bindings generated by [uniffi](https://github.com/mozilla/uniffi-rs). Starts from
-Freefall's pure-Rust crates (MIT, credited in `NOTICE`):
+Platform-neutral. Owns the agent loop, safety, providers, and the driver interface.
+Built from Freefall's MIT Rust crates (credited in `NOTICE`) plus ports of the
+Python planner, providers and decider. Exposed three ways:
 
-| Module | Source | Work needed |
-|---|---|---|
-| `protocol` | Freefall `clients/protocol` | Add `platform: android\|ios`, touch verbs, mobile capabilities |
-| `lines` (command grammar) | Freefall `clients/brain/lines` | Add `tap`, `long_press`, `swipe`, `back`, `home`, `recents`, `notifications` |
-| `gate` (safety) | Freefall `clients/brain/gate` | Mobile risky actions (pay, send, install, permission grant dialogs) |
-| `session`, `owner` | Freefall `clients/core` | Replace loopback-only transport with in-process + optional `wss` |
-| `planner` | Port of Freefall `brain/loop.py` | Streaming line parse → gate → dispatch; wait for fresh frame between turns |
-| `providers` | Port of Freefall `providers/` | OpenAI, Anthropic, Gemini, OpenRouter, OpenAI-compatible local |
-| `decider` | Port of Freefall `decide/` | `risk`, `step_done`, `target`, `addressed_to_agent` |
+- **CLI**: `mobiledive run --device <id> "book a table for two at 7"`.
+- **MCP server**: so other agents (Claude, etc.) can use phones as a tool.
+- **Library** via uniffi: embedded in the Android app for on-phone mode (Phase 3).
 
-The platform side implements three traits taken from Freefall
-`clients/core/src/backend.rs`: `Capture`, `Accessibility`, `Input`. iOS implements
-only `Capture` (and `Input` for in-app surfaces).
+### 3.2 Device driver interface
 
-### 3.2 Android app
+```rust
+trait Device {
+    fn info(&self) -> DeviceInfo;                 // platform, model, screen size, scale
+    fn screenshot(&self) -> Frame;                // JPEG, long edge ≤ 1280 px
+    fn ui_tree(&self) -> Vec<Element>;            // → protocol `ax.elements`
+    fn act(&self, cmd: &Command) -> ActResult;    // tap/long_press/swipe/type/key/launch
+    fn foreground_app(&self) -> AppId;            // for allow/deny lists
+}
+```
 
-- **`AgentAccessibilityService`**: element tree (`AccessibilityNodeInfo` →
-  `ax.elements`), actions (`ACTION_CLICK`, `ACTION_SET_TEXT`, `ACTION_SCROLL_*`),
-  gestures (`dispatchGesture`), global actions (back/home/recents/notifications),
-  screenshots on API 30+, key filtering for the volume kill switch.
-- **Capture**: `takeScreenshot()` by default; MediaProjection fallback for API < 30.
-  Frames scaled to ≤ 1280 px long edge, JPEG q≈0.7, sent only on change.
-- **Overlay**: click-through ink layer + small HUD with a permanent stop button.
-- **Foreground service** (`microphone` type) while a session is live.
-- **Distribution**: GitHub Releases + F-Droid first. Google Play only once our
-  accessibility use and disclosure meet Play's AccessibilityService policy.
+- **AndroidDriver**: talks to `adb`; installs and uses the UIAutomator2 server for
+  fast hierarchy dumps and input; falls back to `adb shell screencap` / `input`.
+- **IosDriver**: talks to WebDriverAgent over HTTP; uses USB port forwarding
+  (e.g. `iproxy` / go-ios) or the phone's Wi-Fi address. Maps XCUIElement types to
+  the element table, and converts points ↔ pixels with the device scale.
+- **AndroidOnDeviceDriver** (Phase 3): the same trait backed by an
+  `AccessibilityService` inside the companion app; no computer needed.
+- **Fake/sandbox driver**: synthetic screens for tests (as Freefall `sandbox` does).
 
-### 3.3 iOS app
+Elements are referenced as `#N`, as in Freefall: the model says `tap #4`, the driver
+taps the element's centre and re-checks it first, returning `stale_target` if the UI
+changed.
 
-- **Broadcast upload extension** captures frames; it only downsamples and hands
-  them to the app over an App Group shared container (memory cap is too tight for
-  the model loop in the extension).
-- **Main app** runs mobiledive-core, mic, STT, TTS; shows answers and pointer hints;
-  Live Activity shows status and a stop control.
-- **In-app browser** (`WKWebView`) where the agent can fully act — the one place
-  iOS allows "drive" mode.
-- **App Intents** so the agent can trigger Shortcuts and system actions the user
-  has explicitly allowed.
+### 3.3 Companion apps (optional, both platforms)
+
+Small apps on the phone, linked to the host over the local network (`wss` + owner proof):
+
+- talk button and mic streaming, spoken replies (TTS);
+- a **stop button** always available (Android: overlay + notification; iOS: Live Activity);
+- confirmation prompts shown on the phone ("Send this message to Dana? Allow / Deny");
+- Android only: draw pointer ink over other apps.
+
+The agent works without them (CLI/MCP from the host); the apps make it feel native.
 
 ---
 
 ## 4. Agent loop (per turn)
 
-1. User holds the talk button (or the assistant gesture on Android); audio → STT.
-2. Instant commands ("scroll down", "go back") run without a model.
-3. Planner gets the newest frame + element table + history, streams command lines.
-4. Each complete line → **gate** (allow / confirm / deny) → platform `Input`.
-5. Client reports `computer.command.results`; the loop waits for a fresh frame.
-6. Replies are spoken (TTS) and drawn as ink on the overlay.
+1. Request arrives (voice from the companion app, text from CLI, or an MCP call).
+2. Instant commands ("go home", "scroll down") run without a model.
+3. Driver returns a fresh screenshot + UI tree; the planner gets those + history and
+   streams command lines (`launch "Maps"`, `tap #3`, `type #5 "coffee"`, `swipe up`).
+4. Each line → **gate** (allow / confirm / deny) → driver `act`.
+5. Result is recorded; the loop waits for the UI to settle and a new frame.
+6. The decider checks `step_done`; the loop ends with `finish` or asks the user.
 
 ---
 
-## 5. Safety and privacy (mobile additions)
+## 5. Safety and privacy
 
-- **Default mode is `guide`**: point and explain; acting must be switched on per session.
-- **Password fields** (`AccessibilityNodeInfo.isPassword`) are blacked out before
-  encoding; `FLAG_SECURE` screens arrive black and we never try to bypass that.
-- **Sensitive-app denylist** on by default: banking, payment, password managers,
-  authenticator apps — the agent may look only if the user opts that app in, and never acts.
-- **Always confirm**: send, pay, buy, delete, install, uninstall, grant permission,
-  change system settings.
-- **Kill switch** always one tap away; any user touch during drive mode pauses the agent.
-- **Keys** live in Android Keystore / iOS Keychain; never logged (port Freefall `redact`).
-- **No telemetry. No backend of our own.** Frames and audio go only to the model
-  providers the user configured, listed on a "what leaves your phone" screen before
-  the first frame.
+- **Default is dry-run** for a new device: the agent shows what it would tap.
+- **Always confirm**: send, post, pay, buy, delete, install/uninstall, grant a
+  permission, change system settings, anything on a system dialog.
+- **App denylist** on by default: banking, payment, password managers,
+  authenticators — the agent will not act in them unless the user opts that app in.
+- **Never** handles Face ID / Touch ID / passcode prompts or types passwords; it
+  stops and hands the phone back. Secure text fields are blacked out in frames.
+- **Stop**: host hotkey, companion-app button, and any user touch during a run pauses it.
+- **Keys** in the OS keychain/keystore; scrubbed from logs (port of Freefall `redact`).
+- **No telemetry, no backend of ours.** Frames and UI text go only to the model
+  provider the user configured; a "what leaves your phone" page lists it.
 
 ---
 
 ## 6. Repository layout (proposed)
 
 ```
-core/            Rust workspace: protocol, lines, gate, planner, providers, ffi (uniffi)
-android/         Kotlin app (Gradle)
-ios/             SwiftUI app + broadcast extension (Xcode / SwiftPM)
-protocol/        mobiledive additions to Freefall protocol v1 (JSON Schema)
-docs/            architecture, decisions (ADRs), privacy
+core/              Rust workspace
+  protocol/        Freefall protocol v1 + mobile additions
+  lines/           command grammar
+  gate/            safety gate
+  agent/           planner loop, decider
+  providers/       model adapters
+  drivers/android/ adb + UIAutomator2
+  drivers/ios/     WebDriverAgent client
+  cli/  mcp/       front ends
+apps/android/      Kotlin companion app (later: on-device driver)
+apps/ios/          SwiftUI companion app
+docs/              architecture, decisions, privacy, device setup guides
 ```
 
 ---
@@ -181,20 +186,18 @@ docs/            architecture, decisions (ADRs), privacy
 
 | Phase | Outcome |
 |---|---|
-| **0 — Spike** | Android app with AccessibilityService that captures frames + element tree and draws an overlay; talks protocol v1 to an unmodified Freefall brain on the user's computer over LAN. Proves the client side with zero brain work. |
-| **1 — Core** | `mobiledive-core` with protocol, lines, gate, one provider (OpenAI-compatible), planner loop; Android runs fully on-device with the user's key. Guide + background modes. |
-| **2 — iOS guide** | Broadcast extension + guide mode on the same core. |
-| **3 — Breadth** | More providers, decider model, on-device STT, drive mode on Android, in-app browser agent on iOS. |
+| **0 — Drive both phones** | Rust CLI with AndroidDriver and IosDriver; screenshot + UI tree + tap/swipe/type; one provider (OpenAI-compatible); gate with confirm in the terminal. Demo: same task ("open Settings and turn on dark mode") on an Android phone and an iPhone. |
+| **1 — Agent quality** | Port planner loop, decider and more providers from Freefall; element re-check; settle detection; benchmark task set on both platforms. |
+| **2 — Companion apps + voice** | Android and iOS apps: talk, stop, confirm on the phone. MCP server. |
+| **3 — Android without a computer** | AccessibilityService driver inside the Android app running mobiledive-core on-device. |
 
 ---
 
 ## 8. Open questions
 
-1. **Brain placement for v1**: on-device Rust port (recommended, no server) vs
-   requiring the user's computer to run the Freefall brain.
-2. **Upstream relationship**: fork Freefall as a monorepo, or depend on its crates
-   and send our mobile additions (platform enum, touch verbs) upstream as PRs.
-3. **Store strategy**: F-Droid/GitHub only at first, or design for Play and App
-   Store review from day one.
-4. **Name and positioning**: mobiledive must not use OpenAI's or Freefall's names or
-   branding in a way that suggests affiliation.
+1. **iOS signing**: free Apple ID (WDA must be re-signed every 7 days) or require a
+   paid developer account; document both.
+2. **Cloud devices**: support device farms (real phones in the cloud) as another driver?
+3. **Upstream**: depend on Freefall's crates and upstream our mobile additions, or vendor them.
+4. **Name and positioning**: avoid OpenAI's or Freefall's names/branding in ways
+   that suggest affiliation.

@@ -1,7 +1,8 @@
 # mobiledive
 
-An open-source voice and screen agent for phones. Talk to it; it looks at your
-screen and helps — pointing, explaining, and on Android, tapping and typing for you.
+An open-source agent that operates phones — Android and iOS. Tell it what you
+want; it reads the screen, then taps, swipes and types to get it done, asking
+before anything risky.
 
 Works with the model you choose (OpenAI, Anthropic, Gemini, OpenRouter, or a local
 model) using your own key. No backend of our own, no telemetry.
