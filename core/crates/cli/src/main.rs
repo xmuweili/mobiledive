@@ -352,11 +352,11 @@ mod tests {
 
     #[test]
     fn lists_reachable_physical_iphones() {
-        let row = "iPhone                        00008000-0000000000000001 (UDID)              connected     iPhone (iPhone00,0)      physical ";
+        let row = "iPhone                        00008000-0000000000000001 (UDID)              connected     iPhone (iPhone00,0)              physical ";
         assert_eq!(paired_phone(row).unwrap(), "iPhone  00008000-0000000000000001  (connected)");
-        let off = "Old phone                     00008000-0000000000000002 (UDID)              unavailable   iPhone18,1                                ";
+        let off = "Old phone                     00008000-0000000000000002 (UDID)              unavailable   iPhone00,1                                ";
         assert!(paired_phone(off).is_none());
-        let sim = "iPhone 18 Pro                 D670056E-2057-428C-A22B-AE85F9071581 (UDID)   connected     iPhone 18 Pro (iPhone19,2)       simulated";
+        let sim = "iPhone Simulator              00000000-0000-0000-0000-000000000003 (UDID)   connected     iPhone (iPhone00,2)              simulated";
         assert!(paired_phone(sim).is_none());
     }
 }

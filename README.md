@@ -23,7 +23,7 @@ and stops to ask before anything risky.
 ```text
 $ mobiledive run --device ios --mode auto "open Settings and check which iOS version this phone runs"
 phone: iphone iOS 27
-model: anthropic:claude-opus-5-5 (effort medium)
+model: anthropic:claude-haiku-5-5 (effort medium)
 
 → launch com.apple.Preferences
 → tap #5 (Button "General")
@@ -53,9 +53,9 @@ model: anthropic:claude-opus-5-5 (effort medium)
 
 | Device | OS | Driver | Result |
 |---|---|---|---|
-| iPhone (USB-C) | iOS 27 | WebDriverAgent | ✅ Claude-driven run completed |
+| iPhone (USB) | iOS 27 | WebDriverAgent | ✅ Claude-driven run completed |
 | Android phone (USB) | Android 17 | on-phone helper, or adb | ✅ Claude-driven run completed |
-| iPhone simulator | iOS 27.2 | WebDriverAgent | ✅ |
+| iPhone simulator | iOS 27 | WebDriverAgent | ✅ |
 | Android emulator | API 37 | adb | ✅ |
 
 ## Quick start
