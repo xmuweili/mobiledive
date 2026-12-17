@@ -1,0 +1,10 @@
+mobiledive
+Copyright (c) 2026 Li Wei
+
+This project's design is derived from Freefall
+(https://github.com/walidboulanouar/freefall), MIT License,
+Copyright (c) 2026 Freefall contributors. Code ported from Freefall will keep
+its original copyright notice and MIT license text.
+
+WebDriverAgent (https://github.com/appium/WebDriverAgent), BSD 3-Clause License,
+is used as an external tool to drive iPhones; it is not vendored in this repository.

@@ -1,0 +1,12 @@
+[package]
+name = "md-android"
+description = "Android driver for mobiledive (adb + uiautomator)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+roxmltree.workspace = true
+md-device.workspace = true
