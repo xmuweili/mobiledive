@@ -20,6 +20,9 @@ Leave it running; it serves on `http://127.0.0.1:8100`, which is mobiledive's de
 
 You need a Mac with Xcode and an Apple developer account (a free Apple ID works,
 but the app must be reinstalled every 7 days; a paid account lasts a year).
+First sign in to that account in **Xcode → Settings → Accounts**, so Xcode can create the
+signing profile (otherwise the build fails with "No Accounts"). Keep the iPhone unlocked
+while WebDriverAgent installs and starts.
 
 1. On the iPhone: **Settings → Privacy & Security → Developer Mode → On**, restart.
 2. Connect it by USB and trust the computer.
