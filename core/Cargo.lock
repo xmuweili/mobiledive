@@ -451,7 +451,9 @@ name = "mobiledive"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "base64",
  "clap",
+ "image",
  "md-agent",
  "md-android",
  "md-device",

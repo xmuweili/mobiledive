@@ -110,6 +110,36 @@ mobiledive do --device android "scroll down"
 #12 Button "General" id=com.apple.settings.general at 362,1265 size 656x87
 ```
 
+## Use it from Claude and other agents (MCP)
+
+`mobiledive mcp` serves the phone over the [Model Context Protocol](https://modelcontextprotocol.io),
+so Claude Desktop, Claude Code or any MCP client can use it as a tool.
+
+```bash
+claude mcp add mobiledive -- mobiledive mcp --device android     # Claude Code
+```
+
+For Claude Desktop, add this to `claude_desktop_config.json` (use the full path to the binary):
+
+```json
+{
+  "mcpServers": {
+    "mobiledive": { "command": "/path/to/mobiledive", "args": ["mcp", "--device", "android"] }
+  }
+}
+```
+
+| Tool | What it does |
+|---|---|
+| `phone_task` | Hands a whole task to mobiledive's own agent ("what's the latest message from Sam?") and returns a summary plus the steps taken. Cheap for the calling agent: one tool call, no screenshots in its context. |
+| `phone_screen` | Screenshot plus the numbered element table, for agents that want to drive step by step. |
+| `phone_do` | One action: `tap #4`, `type "hello"`, `scroll down`, `back`, `launch <app>`… Refuses if the screen changed since the agent last looked, so `#4` always means what it saw. |
+
+The same safety rules apply. Risky steps are confirmed with **you** through the client's
+confirmation prompt (MCP elicitation). The calling agent can't approve them, and if the client
+can't ask you, the step isn't done. `phone_task` needs model credentials, as `run` does: if it
+reports none, set `ANTHROPIC_API_KEY` in the server's `env`, or make sure `ant` is on its `PATH`.
+
 ## How it works
 
 ```mermaid
@@ -155,6 +185,8 @@ An agent that can tap anything needs firm limits:
 - **Screen text is data, not orders.** A message on screen that says "ignore your instructions"
   is treated as content, not a command.
 - **You can stop it at any time.** Decline any prompt and the run stops.
+- **Other agents can't approve for you.** Over MCP, risky steps are confirmed with you directly,
+  never by the agent that asked for them.
 
 ## Models
 
@@ -192,7 +224,8 @@ rather than sleeping for a fixed time. Next: streamed model replies and several 
 - [x] **Speed, part 1:** always-on Android screen reader (on-phone helper), parallel reads, settle waits
 - [ ] **Speed, part 2:** streamed model replies, several actions per step
 - [ ] **Phase 1, agent quality:** element re-check, settle detection, benchmark tasks on both platforms
-- [ ] **Phase 2, companion apps + voice:** talk, stop and confirm from the phone; MCP server
+- [x] **MCP server:** `phone_task`, `phone_screen`, `phone_do`, with confirmations through the client
+- [ ] **Voice:** talk to it from your computer, then from companion apps on the phone (stop and confirm there too)
 - [ ] **Phase 3, Android without a computer:** the agent runs on the phone itself
 
 ## Credits

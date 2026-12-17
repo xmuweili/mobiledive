@@ -94,7 +94,12 @@ Built from Freefall's MIT Rust crates (credited in `NOTICE`) plus ports of the
 Python planner, providers and decider. Exposed three ways:
 
 - **CLI**: `mobiledive run --device <id> "book a table for two at 7"`.
-- **MCP server**: so other agents (Claude, etc.) can use phones as a tool.
+- **MCP server** (`mobiledive mcp`, `core/crates/cli/src/mcp.rs`): newline-delimited JSON-RPC
+  over stdio, written without an SDK. Tools: `phone_task` (runs the agent loop in auto mode),
+  `phone_screen` and `phone_do` (the same command grammar the model uses). Gate confirmations
+  go to the person through MCP elicitation; with no elicitation support they are declined.
+  `phone_do` re-reads the screen and refuses an element number whose role, label or position
+  changed since the caller's last `phone_screen`.
 - **Library** via uniffi: embedded in the Android app for on-phone mode (Phase 3).
 
 ### 3.2 Device driver interface

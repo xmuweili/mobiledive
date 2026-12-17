@@ -4,6 +4,8 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::process::Command as Proc;
 use std::time::Duration;
 
+mod mcp;
+
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use md_agent::gate::{Gate, Verdict};
@@ -52,21 +54,8 @@ enum Cmd {
     Run {
         #[arg(short, long, default_value = "auto")]
         device: String,
-        /// Model provider.
-        #[arg(long, value_enum, default_value_t = ProviderKind::Anthropic)]
-        provider: ProviderKind,
-        /// Model id (anthropic default: claude-haiku-5-5; e.g. claude-opus-5-5 for hard tasks; required for openai).
-        #[arg(long, env = "MOBILEDIVE_MODEL")]
-        model: Option<String>,
-        /// API base URL (OpenAI-compatible servers, proxies).
-        #[arg(long)]
-        base_url: Option<String>,
-        /// Claude effort: low, medium, high, xhigh, max.
-        #[arg(long, default_value = "medium")]
-        effort: String,
-        /// Claude fast mode: faster output at a higher price (with --model claude-opus-5-5).
-        #[arg(long)]
-        fast: bool,
+        #[command(flatten)]
+        model: ModelArgs,
         /// step: ask before every action. auto: ask only for risky ones. dry-run: show the first step only.
         #[arg(long, value_enum, default_value_t = ModeArg::Step)]
         mode: ModeArg,
@@ -78,6 +67,52 @@ enum Cmd {
         /// What you want done.
         task: Vec<String>,
     },
+    /// Serve the phone to other agents over MCP (stdio), for Claude Desktop, Claude Code and other MCP clients.
+    Mcp {
+        #[arg(short, long, default_value = "auto")]
+        device: String,
+        #[command(flatten)]
+        model: ModelArgs,
+        /// Default step limit for phone_task.
+        #[arg(long, default_value_t = 20)]
+        max_steps: usize,
+        /// Allow acting in an app the safety gate treats as sensitive (repeatable).
+        #[arg(long = "allow-app")]
+        allow_apps: Vec<String>,
+    },
+}
+
+#[derive(clap::Args, Clone)]
+struct ModelArgs {
+    /// Model provider.
+    #[arg(long, value_enum, default_value_t = ProviderKind::Anthropic)]
+    provider: ProviderKind,
+    /// Model id (anthropic default: claude-haiku-5-5; e.g. claude-opus-5-5 for hard tasks; required for openai).
+    #[arg(long, env = "MOBILEDIVE_MODEL")]
+    model: Option<String>,
+    /// API base URL (OpenAI-compatible servers, proxies).
+    #[arg(long)]
+    base_url: Option<String>,
+    /// Claude effort: low, medium, high, xhigh, max.
+    #[arg(long, default_value = "medium")]
+    effort: String,
+    /// Claude fast mode: faster output at a higher price (with --model claude-opus-5-5).
+    #[arg(long)]
+    fast: bool,
+}
+
+impl ModelArgs {
+    fn build(&self) -> Result<Box<dyn Model>> {
+        Ok(match self.provider {
+            ProviderKind::Anthropic => {
+                Box::new(Anthropic::from_env(self.model.as_deref(), &self.effort, self.base_url.as_deref())?.fast(self.fast)?)
+            }
+            ProviderKind::Openai => {
+                let m = self.model.as_deref().context("--model is required with --provider openai")?;
+                Box::new(OpenAiCompatible::from_env(m, self.base_url.as_deref())?)
+            }
+        })
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -309,18 +344,18 @@ fn main() -> Result<()> {
             println!("ok: {done}");
             Ok(())
         }
-        Cmd::Run { device, provider, model, base_url, effort, fast, mode, max_steps, allow_apps, task } => {
+        Cmd::Mcp { device, model, max_steps, allow_apps } => mcp::serve(mcp::Options {
+            max_steps,
+            gate: Gate { allowed_apps: allow_apps, ..Gate::default() },
+            open_device: Box::new(move || open_device(&device)),
+            make_model: Box::new(move || model.build()),
+        }),
+        Cmd::Run { device, model, mode, max_steps, allow_apps, task } => {
             let task = task.join(" ");
             if task.trim().is_empty() {
                 bail!("say what you want done, e.g. mobiledive run \"turn on dark mode\"");
             }
-            let model: Box<dyn Model> = match provider {
-                ProviderKind::Anthropic => Box::new(Anthropic::from_env(model.as_deref(), &effort, base_url.as_deref())?.fast(fast)?),
-                ProviderKind::Openai => {
-                    let m = model.context("--model is required with --provider openai")?;
-                    Box::new(OpenAiCompatible::from_env(&m, base_url.as_deref())?)
-                }
-            };
+            let model = model.build()?;
             let mut dev = open_device(&device)?;
             println!("phone: {}\nmodel: {}\ntask:  {task}\n", dev.info().name, model.describe());
             let config = Config {
