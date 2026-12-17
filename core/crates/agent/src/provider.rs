@@ -66,6 +66,7 @@ pub struct Anthropic {
     base_url: String,
     auth: AnthropicAuth,
     http: ureq::Agent,
+    fast: bool,
 }
 
 impl Anthropic {
@@ -92,7 +93,14 @@ impl Anthropic {
                 .to_string(),
             auth,
             http: agent(),
+            fast: false,
         })
+    }
+
+    /// Fast mode (`speed: "fast"`): faster output at a higher price.
+    pub fn fast(mut self, on: bool) -> Self {
+        self.fast = on;
+        self
     }
 }
 
@@ -120,7 +128,8 @@ fn claude_high_res(model: &str) -> bool {
 
 impl Model for Anthropic {
     fn describe(&self) -> String {
-        format!("anthropic:{} (effort {})", self.model, self.effort)
+        let fast = if self.fast { ", fast" } else { "" };
+        format!("anthropic:{} (effort {}{fast})", self.model, self.effort)
     }
 
     fn image_limits(&self) -> ImageLimits {
@@ -149,6 +158,9 @@ impl Model for Anthropic {
         });
         if fallback {
             body["fallbacks"] = json!("default");
+        }
+        if self.fast {
+            body["speed"] = json!("fast");
         }
         let mut req = self
             .http

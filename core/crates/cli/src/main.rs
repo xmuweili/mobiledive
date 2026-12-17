@@ -53,6 +53,9 @@ enum Cmd {
         /// Claude effort: low, medium, high, xhigh, max.
         #[arg(long, default_value = "medium")]
         effort: String,
+        /// Claude fast mode: faster output at a higher price (Claude Opus 5.5).
+        #[arg(long)]
+        fast: bool,
         /// step: ask before every action. auto: ask only for risky ones. dry-run: show the first step only.
         #[arg(long, value_enum, default_value_t = ModeArg::Step)]
         mode: ModeArg,
@@ -222,13 +225,13 @@ fn main() -> Result<()> {
             println!("ok: {done}");
             Ok(())
         }
-        Cmd::Run { device, provider, model, base_url, effort, mode, max_steps, allow_apps, task } => {
+        Cmd::Run { device, provider, model, base_url, effort, fast, mode, max_steps, allow_apps, task } => {
             let task = task.join(" ");
             if task.trim().is_empty() {
                 bail!("say what you want done, e.g. mobiledive run \"turn on dark mode\"");
             }
             let model: Box<dyn Model> = match provider {
-                ProviderKind::Anthropic => Box::new(Anthropic::from_env(model.as_deref(), &effort, base_url.as_deref())?),
+                ProviderKind::Anthropic => Box::new(Anthropic::from_env(model.as_deref(), &effort, base_url.as_deref())?.fast(fast)),
                 ProviderKind::Openai => {
                     let m = model.context("--model is required with --provider openai")?;
                     Box::new(OpenAiCompatible::from_env(&m, base_url.as_deref())?)
@@ -244,7 +247,7 @@ fn main() -> Result<()> {
                 },
                 max_steps,
                 gate: Gate { allowed_apps: allow_apps, ..Gate::default() },
-                settle: Duration::from_millis(1200),
+                settle: Duration::from_millis(500),
             };
             let mut ui = TermUi { interactive: io::stdin().is_terminal() };
             let outcome = Agent::new(dev.as_mut(), model.as_ref(), config).run(&task, &mut ui)?;

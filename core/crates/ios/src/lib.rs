@@ -133,16 +133,24 @@ impl Device for IosDevice {
     }
 
     fn snapshot(&mut self) -> Result<Snapshot> {
-        let b64 = self.get("/screenshot")?;
+        // Screenshot, accessibility tree and foreground app are independent
+        // requests; fetch them at the same time.
+        let (shot, tree, app) = std::thread::scope(|sc| {
+            let tree = sc.spawn(|| self.get("/source?format=json"));
+            let app = sc.spawn(|| self.get("/wda/activeAppInfo"));
+            let shot = self.get("/screenshot");
+            (shot, tree.join(), app.join())
+        });
+        let b64 = shot?;
         let png = base64::engine::general_purpose::STANDARD
             .decode(b64.as_str().ok_or_else(|| anyhow!("screenshot is not a string"))?)
             .context("decoding screenshot base64")?;
         let screenshot = md_device::image::load_from_memory(&png).context("decoding screenshot PNG")?;
-        let tree = self.get("/source?format=json")?;
+        let tree = tree.map_err(|_| anyhow!("source request panicked"))??;
         let elements = parse_tree(&tree, self.info.width, self.info.height);
-        let app = self
-            .get("/wda/activeAppInfo")
+        let app = app
             .ok()
+            .and_then(|r| r.ok())
             .and_then(|v| v["bundleId"].as_str().map(str::to_string))
             .unwrap_or_default();
         Ok(Snapshot { screenshot, elements, app })
