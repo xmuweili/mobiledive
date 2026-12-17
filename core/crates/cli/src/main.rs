@@ -129,15 +129,32 @@ fn list_devices() -> Result<()> {
     }
     if let Ok(out) = Proc::new("xcrun").args(["devicectl", "list", "devices"]).output() {
         let text = String::from_utf8_lossy(&out.stdout);
-        let phones: Vec<&str> = text.lines().filter(|l| l.contains("physical") && l.contains("available")).collect();
+        let phones: Vec<String> = text.lines().filter_map(paired_phone).collect();
         if !phones.is_empty() {
             println!("  paired iPhones (need WebDriverAgent running to be driven):");
             for p in phones {
-                println!("    {}", p.split_whitespace().take(4).collect::<Vec<_>>().join(" "));
+                println!("    {p}");
             }
         }
     }
     Ok(())
+}
+
+/// One row of `xcrun devicectl list devices` for a physical, reachable iPhone,
+/// as "name  udid  (state)".
+fn paired_phone(line: &str) -> Option<String> {
+    if !line.trim_end().ends_with("physical") {
+        return None;
+    }
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let i = words.iter().position(|w| *w == "(UDID)")?;
+    let udid = words.get(i.checked_sub(1)?)?;
+    let state = words.get(i + 1)?;
+    if !matches!(*state, "available" | "connected") {
+        return None;
+    }
+    let name = line[..line.find(udid)?].trim();
+    Some(format!("{name}  {udid}  ({state})"))
 }
 
 struct TermUi {
@@ -239,5 +256,20 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::paired_phone;
+
+    #[test]
+    fn lists_reachable_physical_iphones() {
+        let row = "iPhone                        00008000-0000000000000001 (UDID)              connected     iPhone (iPhone00,0)      physical ";
+        assert_eq!(paired_phone(row).unwrap(), "iPhone  00008000-0000000000000001  (connected)");
+        let off = "Old phone                     00008000-0000000000000002 (UDID)              unavailable   iPhone18,1                                ";
+        assert!(paired_phone(off).is_none());
+        let sim = "iPhone 18 Pro                 D670056E-2057-428C-A22B-AE85F9071581 (UDID)   connected     iPhone 18 Pro (iPhone19,2)       simulated";
+        assert!(paired_phone(sim).is_none());
     }
 }
