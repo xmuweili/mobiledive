@@ -109,8 +109,14 @@ trait Device {
 }
 ```
 
-- **AndroidDriver**: talks to `adb`; installs and uses the UIAutomator2 server for
-  fast hierarchy dumps and input; falls back to `adb shell screencap` / `input`.
+- **AndroidDriver**: talks to `adb`. When installed, it uses mobiledive's own
+  on-phone helper (`android/helper`): a long-running instrumentation built on the
+  public `UiAutomation` API that serves screenshots, the accessibility tree and
+  input on a localhost port reached through `adb forward` (about 0.2 s per screen
+  read, against about 3 s for `screencap` + `uiautomator dump`). It falls back to
+  `adb shell screencap` / `uiautomator dump` / `input` when the helper is absent
+  or stops answering. The helper's tree walker is the seed of the Phase 3
+  on-device driver.
 - **IosDriver**: talks to WebDriverAgent over HTTP; uses USB port forwarding
   (e.g. `iproxy` / go-ios) or the phone's Wi-Fi address. Maps XCUIElement types to
   the element table, and converts points ↔ pixels with the device scale.

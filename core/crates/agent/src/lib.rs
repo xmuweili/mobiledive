@@ -7,6 +7,7 @@ pub mod observe;
 pub mod provider;
 
 use std::thread::sleep;
+use std::time::Instant;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
@@ -32,12 +33,14 @@ pub struct Config {
     pub max_steps: usize,
     pub gate: Gate,
     /// Pause after acting before the next screenshot.
+    /// Pause after acting, before the next screen read. Short: the drivers
+    /// themselves wait for the UI to settle (helper/uiautomator idle, WDA quiescence).
     pub settle: Duration,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { mode: Mode::Step, max_steps: 30, gate: Gate::default(), settle: Duration::from_millis(1200) }
+        Config { mode: Mode::Step, max_steps: 30, gate: Gate::default(), settle: Duration::from_millis(150) }
     }
 }
 
@@ -151,13 +154,17 @@ impl<'a> Agent<'a> {
         let limits = self.model.image_limits();
         for step in 1..=self.config.max_steps {
             ui.status(&format!("step {step}: reading the screen"));
+            let t0 = Instant::now();
             let obs = self.observe(limits)?;
+            let read = t0.elapsed();
             let prompt = self.prompt(task, step, &obs);
-            ui.status(&format!("step {step}: asking {}", self.model.describe()));
+            ui.status(&format!("step {step}: asking {} (screen read in {:.1}s)", self.model.describe(), read.as_secs_f64()));
+            let t1 = Instant::now();
             let reply = match self.model.complete(SYSTEM_PROMPT, &prompt, &obs.jpeg) {
                 Ok(r) => r,
                 Err(e) => return Ok(Outcome::Stopped(format!("model error: {e:#}"))),
             };
+            ui.status(&format!("step {step}: model answered in {:.1}s", t1.elapsed().as_secs_f64()));
             let mut ran_any = false;
             let mut errors = Vec::new();
             for parsed in lines::parse_reply(&reply) {

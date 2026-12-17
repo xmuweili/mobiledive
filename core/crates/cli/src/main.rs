@@ -23,6 +23,17 @@ struct Cli {
 enum Cmd {
     /// List phones mobiledive can reach.
     Devices,
+    /// Manage the on-phone Android helper that makes screen reads ~10x faster.
+    Helper {
+        #[arg(value_enum)]
+        action: HelperAction,
+        /// Android serial (default: the only connected Android device).
+        #[arg(short, long)]
+        device: Option<String>,
+        /// Helper APK to install (default: $MOBILEDIVE_HELPER_APK, then android/helper/build/mobiledive-helper.apk).
+        #[arg(long)]
+        apk: Option<std::path::PathBuf>,
+    },
     /// Print the element table and save the screenshot the model would see.
     Inspect {
         #[arg(short, long, default_value = "auto")]
@@ -44,7 +55,7 @@ enum Cmd {
         /// Model provider.
         #[arg(long, value_enum, default_value_t = ProviderKind::Anthropic)]
         provider: ProviderKind,
-        /// Model id (anthropic default: claude-opus-5-5; required for openai).
+        /// Model id (anthropic default: claude-haiku-5-5; e.g. claude-opus-5-5 for hard tasks; required for openai).
         #[arg(long, env = "MOBILEDIVE_MODEL")]
         model: Option<String>,
         /// API base URL (OpenAI-compatible servers, proxies).
@@ -53,6 +64,9 @@ enum Cmd {
         /// Claude effort: low, medium, high, xhigh, max.
         #[arg(long, default_value = "medium")]
         effort: String,
+        /// Claude fast mode: faster output at a higher price (with --model claude-opus-5-5).
+        #[arg(long)]
+        fast: bool,
         /// step: ask before every action. auto: ask only for risky ones. dry-run: show the first step only.
         #[arg(long, value_enum, default_value_t = ModeArg::Step)]
         mode: ModeArg,
@@ -80,13 +94,85 @@ enum ModeArg {
 }
 
 /// `android`, `android:<serial>`, `ios`, `ios:<WebDriverAgent URL>`, or `auto`.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum HelperAction {
+    /// Install or update the helper on the phone, then start it.
+    Install,
+    Start,
+    Stop,
+    Status,
+}
+
+fn open_android(serial: Option<&str>) -> Result<md_android::AndroidDevice> {
+    let dev = md_android::AndroidDevice::connect(serial)?;
+    if !dev.helper_active() && !dev.helper_installed() {
+        eprintln!("tip: `mobiledive helper install` makes reading this phone's screen about 10x faster");
+    }
+    Ok(dev)
+}
+
+/// The helper APK: --apk, $MOBILEDIVE_HELPER_APK, or the build output found
+/// from the current directory or the binary's location upward.
+fn helper_apk(arg: Option<std::path::PathBuf>) -> Result<std::path::PathBuf> {
+    if let Some(p) = arg.or_else(|| std::env::var_os("MOBILEDIVE_HELPER_APK").map(Into::into)) {
+        return Ok(p);
+    }
+    let rel = std::path::Path::new("android/helper/build/mobiledive-helper.apk");
+    let mut starts = vec![std::env::current_dir()?];
+    if let Ok(exe) = std::env::current_exe() {
+        starts.push(exe);
+    }
+    for start in starts {
+        for dir in start.ancestors() {
+            let p = dir.join(rel);
+            if p.is_file() {
+                return Ok(p);
+            }
+        }
+    }
+    bail!("helper APK not found; build it with android/helper/build.sh or pass --apk")
+}
+
+fn helper_cmd(action: HelperAction, device: Option<String>, apk: Option<std::path::PathBuf>) -> Result<()> {
+    std::env::set_var("MOBILEDIVE_HELPER", "off"); // manage it explicitly below
+    let mut dev = md_android::AndroidDevice::connect(device.as_deref())?;
+    let name = dev.info().name.clone();
+    match action {
+        HelperAction::Install => {
+            let apk = helper_apk(apk)?;
+            println!("installing {} on {name}", apk.display());
+            dev.install_helper(&apk)?;
+            dev.start_helper()?;
+            println!("helper installed and running");
+        }
+        HelperAction::Start => {
+            dev.start_helper()?;
+            println!("helper running on {name}");
+        }
+        HelperAction::Stop => {
+            dev.stop_helper();
+            println!("helper stopped on {name}");
+        }
+        HelperAction::Status => {
+            if !dev.helper_installed() {
+                println!("helper not installed on {name}");
+            } else if dev.helper_running() {
+                println!("helper installed and running on {name}");
+            } else {
+                println!("helper installed on {name}, not running (it starts on the next run, or `mobiledive helper start`)");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn open_device(spec: &str) -> Result<Box<dyn Device>> {
     let (kind, arg) = match spec.split_once(':') {
         Some((k, a)) if k == "android" || k == "ios" => (k, Some(a)),
         _ => (spec, None),
     };
     match kind {
-        "android" => Ok(Box::new(md_android::AndroidDevice::connect(arg)?)),
+        "android" => Ok(Box::new(open_android(arg)?)),
         "ios" => Ok(Box::new(md_ios::IosDevice::connect(arg)?)),
         "auto" => {
             let android: Vec<_> = md_android::list_serials()
@@ -96,7 +182,7 @@ fn open_device(spec: &str) -> Result<Box<dyn Device>> {
                 .collect();
             let ios = md_ios::IosDevice::connect(None).ok();
             match (android.len(), ios) {
-                (1, None) => Ok(Box::new(md_android::AndroidDevice::connect(None)?)),
+                (1, None) => Ok(Box::new(open_android(None)?)),
                 (0, Some(d)) => Ok(Box::new(d)),
                 (0, None) => bail!("no phone found: connect an Android device (adb) or start WebDriverAgent; see `mobiledive devices`"),
                 _ => bail!("several phones found; choose one with --device (see `mobiledive devices`)"),
@@ -206,6 +292,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Devices => list_devices(),
+        Cmd::Helper { action, device, apk } => helper_cmd(action, device, apk),
         Cmd::Inspect { device, out } => {
             let mut dev = open_device(&device)?;
             let snap = dev.snapshot()?;
@@ -222,13 +309,13 @@ fn main() -> Result<()> {
             println!("ok: {done}");
             Ok(())
         }
-        Cmd::Run { device, provider, model, base_url, effort, mode, max_steps, allow_apps, task } => {
+        Cmd::Run { device, provider, model, base_url, effort, fast, mode, max_steps, allow_apps, task } => {
             let task = task.join(" ");
             if task.trim().is_empty() {
                 bail!("say what you want done, e.g. mobiledive run \"turn on dark mode\"");
             }
             let model: Box<dyn Model> = match provider {
-                ProviderKind::Anthropic => Box::new(Anthropic::from_env(model.as_deref(), &effort, base_url.as_deref())?),
+                ProviderKind::Anthropic => Box::new(Anthropic::from_env(model.as_deref(), &effort, base_url.as_deref())?.fast(fast)?),
                 ProviderKind::Openai => {
                     let m = model.context("--model is required with --provider openai")?;
                     Box::new(OpenAiCompatible::from_env(&m, base_url.as_deref())?)
@@ -244,7 +331,7 @@ fn main() -> Result<()> {
                 },
                 max_steps,
                 gate: Gate { allowed_apps: allow_apps, ..Gate::default() },
-                settle: Duration::from_millis(1200),
+                settle: Duration::from_millis(150),
             };
             let mut ui = TermUi { interactive: io::stdin().is_terminal() };
             let outcome = Agent::new(dev.as_mut(), model.as_ref(), config).run(&task, &mut ui)?;
