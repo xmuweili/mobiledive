@@ -12,7 +12,11 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
 use serde_json::{json, Value};
 
-pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-opus-5-5";
+/// Haiku 5.5: on phone tasks it matched Opus 5.5 in accuracy, answered in
+/// ~0.9 s per step, and costs about 1/40 as much. Pick another with --model.
+pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-haiku-5-5";
+/// Models that accept fast mode (`speed: "fast"`).
+pub const FAST_MODE_MODELS: &[&str] = &["claude-opus-5-5", "claude-fable-5-2", "claude-mythos-5-2"];
 const ANTHROPIC_VERSION: &str = "2026-10-21";
 const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 /// Models that accept server-side refusal fallbacks (`fallbacks: "default"`).
@@ -98,9 +102,16 @@ impl Anthropic {
     }
 
     /// Fast mode (`speed: "fast"`): faster output at a higher price.
-    pub fn fast(mut self, on: bool) -> Self {
+    pub fn fast(mut self, on: bool) -> Result<Self> {
+        if on && !FAST_MODE_MODELS.contains(&self.model.as_str()) {
+            bail!(
+                "--fast works only with {}; {} has no fast mode",
+                FAST_MODE_MODELS.join(", "),
+                self.model
+            );
+        }
         self.fast = on;
-        self
+        Ok(self)
     }
 }
 
@@ -271,6 +282,7 @@ mod tests {
     #[test]
     fn high_res_detection() {
         assert!(claude_high_res("claude-opus-5-5"));
+        assert!(claude_high_res("claude-haiku-5-5"));
         assert!(claude_high_res("claude-sonnet-5-5"));
         assert!(claude_high_res("claude-opus-4-7"));
         assert!(!claude_high_res("claude-sonnet-4-6"));
