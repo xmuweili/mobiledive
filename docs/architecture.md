@@ -119,8 +119,11 @@ trait Device {
 - **Fake/sandbox driver**: synthetic screens for tests (as Freefall `sandbox` does).
 
 Elements are referenced as `#N`, as in Freefall: the model says `tap #4`, the driver
-taps the element's centre and re-checks it first, returning `stale_target` if the UI
-changed.
+taps the element's centre. Raw coordinates are **pixels in the screenshot the model
+was sent**: the agent resizes the screenshot itself to a size the model will not
+resize again, so model coordinates map back exactly (models locate absolute pixels
+more reliably than a normalized 0–1000 grid). Re-checking an element before acting
+(`stale_target`) comes in Phase 1.
 
 ### 3.3 Companion apps (optional, both platforms)
 
