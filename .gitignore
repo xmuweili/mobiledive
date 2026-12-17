@@ -26,3 +26,7 @@ DerivedData/
 
 # Rust build output
 target/
+
+# Android helper build output and local signing key
+android/helper/build/
+android/helper/.keystore

@@ -33,12 +33,14 @@ pub struct Config {
     pub max_steps: usize,
     pub gate: Gate,
     /// Pause after acting before the next screenshot.
+    /// Pause after acting, before the next screen read. Short: the drivers
+    /// themselves wait for the UI to settle (helper/uiautomator idle, WDA quiescence).
     pub settle: Duration,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { mode: Mode::Step, max_steps: 30, gate: Gate::default(), settle: Duration::from_millis(500) }
+        Config { mode: Mode::Step, max_steps: 30, gate: Gate::default(), settle: Duration::from_millis(150) }
     }
 }
 

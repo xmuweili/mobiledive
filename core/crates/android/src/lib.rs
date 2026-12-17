@@ -1,11 +1,14 @@
 //! Android driver: drives a phone or emulator through `adb`.
 //!
-//! - screen: `screencap -p`
-//! - UI tree: `uiautomator dump`
-//! - input: `input tap|swipe|text|keyevent`, apps via `monkey`
+//! Two ways to read and drive the screen:
+//! - the on-phone helper (`android/helper`, see [`helper`]): about 0.2 s per
+//!   screen read, used automatically when it is installed;
+//! - stock tools otherwise: `screencap`, `uiautomator dump` (about 3 s),
+//!   `input tap|swipe|text|keyevent`.
 //!
-//! Requires USB or wireless debugging enabled on the phone. Phase 0 uses only
-//! stock tools on the device; a faster UIAutomator2 server comes later.
+//! Apps are launched with `monkey`. Requires USB or wireless debugging.
+
+pub mod helper;
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -13,7 +16,11 @@ use std::thread::sleep;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
+use helper::{Helper, TextResult};
 use md_device::{Action, Device, DeviceInfo, Element, Key, Platform, Rect, Snapshot};
+
+/// How long a screen read waits for the UI to settle when the helper is used.
+const SETTLE: Duration = Duration::from_millis(1500);
 
 pub struct AndroidDevice {
     adb: PathBuf,
@@ -21,6 +28,8 @@ pub struct AndroidDevice {
     natural: (f64, f64),
     /// `width`/`height` follow the current orientation, updated on each snapshot.
     info: DeviceInfo,
+    /// The on-phone helper and the local port forwarded to it, when running.
+    helper: Option<(Helper, u16)>,
 }
 
 /// Find the `adb` binary: `$ADB`, `$ANDROID_HOME`, the macOS SDK default, then `PATH`.
@@ -84,6 +93,7 @@ impl AndroidDevice {
         let mut dev = AndroidDevice {
             adb,
             natural: (0.0, 0.0),
+            helper: None,
             info: DeviceInfo {
                 platform: Platform::Android,
                 id: serial.clone(),
@@ -101,7 +111,213 @@ impl AndroidDevice {
         if !model.trim().is_empty() {
             dev.info.name = format!("{} ({})", model.trim(), dev.info.id);
         }
+        if std::env::var("MOBILEDIVE_HELPER").map(|v| v != "off").unwrap_or(true) {
+            if let Err(e) = dev.start_helper() {
+                if dev.helper_installed() {
+                    eprintln!("note: the mobiledive helper did not start ({e:#}); using adb instead");
+                }
+            }
+        }
         Ok(dev)
+    }
+
+    /// Whether the fast on-phone helper is in use.
+    pub fn helper_active(&self) -> bool {
+        self.helper.is_some()
+    }
+
+    pub fn helper_installed(&self) -> bool {
+        self.shell(&format!("pm list packages {}", helper::PACKAGE))
+            .map(|o| o.lines().any(|l| l.trim() == format!("package:{}", helper::PACKAGE)))
+            .unwrap_or(false)
+    }
+
+    /// Install (or update) the helper APK on the phone.
+    pub fn install_helper(&mut self, apk: &std::path::Path) -> Result<()> {
+        helper::check_apk(apk)?;
+        self.stop_helper();
+        let out = Command::new(&self.adb)
+            .arg("-s")
+            .arg(&self.info.id)
+            .args(["install", "-r", "-t"])
+            .arg(apk)
+            .output()
+            .context("adb install")?;
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        if !out.status.success() || !text.contains("Success") {
+            bail!("installing the helper failed: {}", text.trim());
+        }
+        Ok(())
+    }
+
+    /// Whether a helper is answering on the phone right now (does not start it).
+    pub fn helper_running(&self) -> bool {
+        if self.helper.is_some() {
+            return true;
+        }
+        let port = match self
+            .adb_out(&["forward", "tcp:0", &format!("tcp:{}", helper::DEVICE_PORT)])
+            .and_then(|o| helper::parse_forward_port(&o))
+        {
+            Ok(p) => p,
+            Err(_) => return false,
+        };
+        let up = Helper::new(port).alive();
+        self.remove_forward(port);
+        up
+    }
+
+    /// Connect to the helper, starting it if it is installed but not running.
+    pub fn start_helper(&mut self) -> Result<()> {
+        if self.helper.is_some() {
+            return Ok(());
+        }
+        let port = helper::parse_forward_port(&self.adb_out(&["forward", "tcp:0", &format!("tcp:{}", helper::DEVICE_PORT)])?)?;
+        let h = Helper::new(port);
+        if !h.alive() {
+            if !self.helper_installed() {
+                self.remove_forward(port);
+                bail!("the helper is not installed (run `mobiledive helper install`)");
+            }
+            // Detached, so it keeps running after this process and adb exit.
+            self.shell(&format!(
+                "nohup am instrument -w -e port {} {} >/dev/null 2>&1 &",
+                helper::DEVICE_PORT,
+                helper::INSTRUMENTATION
+            ))?;
+            let mut up = false;
+            for _ in 0..20 {
+                sleep(Duration::from_millis(250));
+                if h.alive() {
+                    up = true;
+                    break;
+                }
+            }
+            if !up {
+                self.remove_forward(port);
+                bail!("the helper did not answer after starting it");
+            }
+        }
+        self.helper = Some((h, port));
+        Ok(())
+    }
+
+    /// Stop the helper if it is running (harmless if it is not).
+    pub fn stop_helper(&mut self) {
+        if let Some((h, port)) = self.helper.take() {
+            let _ = h.quit();
+            self.remove_forward(port);
+        }
+        let _ = self.shell(&format!("am force-stop {}", helper::PACKAGE));
+    }
+
+    fn remove_forward(&self, port: u16) {
+        let _ = self.adb_out(&["forward", "--remove", &format!("tcp:{port}")]);
+    }
+
+    fn adb_out(&self, args: &[&str]) -> Result<String> {
+        let out = Command::new(&self.adb)
+            .arg("-s")
+            .arg(&self.info.id)
+            .args(args)
+            .output()
+            .with_context(|| format!("adb {}", args.join(" ")))?;
+        if !out.status.success() {
+            bail!("adb {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    }
+
+    /// Perform an action through the helper. `Ok(false)` means "use adb":
+    /// launching apps, and text the focused field would not accept.
+    ///
+    /// The outer error means the helper itself failed (fall back to adb); the
+    /// inner one means this action failed or was refused (do not retry).
+    fn helper_perform(&mut self, action: &Action) -> Result<Result<bool>> {
+        let (h, _) = self.helper.as_ref().ok_or_else(|| anyhow!("helper not running"))?;
+        match action {
+            Action::Tap { x, y } => h.tap(*x, *y)?,
+            Action::LongPress { x, y, ms } => h.long_press(*x, *y, *ms)?,
+            Action::Swipe { x1, y1, x2, y2, ms } => h.swipe(*x1, *y1, *x2, *y2, *ms)?,
+            Action::Key(key) => h.key(match key {
+                Key::Back => 4,
+                Key::Home => 3,
+                Key::Enter => 66,
+            })?,
+            Action::Type { text } => {
+                for (i, line) in text.split('\n').enumerate() {
+                    if i > 0 {
+                        h.key(66)?;
+                    }
+                    if line.is_empty() {
+                        continue;
+                    }
+                    match h.text(line)? {
+                        TextResult::Typed => {}
+                        TextResult::Refused(why) => return Ok(Err(anyhow!("not typing: {why}"))),
+                        TextResult::NotAccepted(_) => {
+                            // No focused field reachable through accessibility; type keys instead.
+                            let typed = escape_input_text(line).and_then(|t| self.shell(&format!("input text {t}")));
+                            if let Err(e) = typed {
+                                return Ok(Err(e));
+                            }
+                        }
+                    }
+                }
+            }
+            Action::Launch { .. } => return Ok(Ok(false)),
+        }
+        Ok(Ok(true))
+    }
+
+    /// Screen read through the helper: wait for the UI to settle, then take the
+    /// tree and the screenshot (both fast), retrying if the phone rotated.
+    fn helper_snapshot(&mut self) -> Result<Snapshot> {
+        let (mut rotations, mut empty_retries) = (0, 0);
+        loop {
+            let (h, _) = self.helper.as_ref().ok_or_else(|| anyhow!("helper not running"))?;
+            let xml = h.hierarchy(SETTLE)?;
+            let jpeg = h.screenshot()?;
+            let screenshot = md_device::image::load_from_memory(&jpeg).context("decoding helper screenshot")?;
+            if let Some(s) = self.finish_snapshot(screenshot, &xml)? {
+                // An app that has just opened can be in front before it has drawn
+                // anything. Give an empty screen a moment (up to ~1.2 s) to fill in.
+                if s.elements.is_empty() && empty_retries < 6 {
+                    empty_retries += 1;
+                    sleep(Duration::from_millis(200));
+                    continue;
+                }
+                return Ok(s);
+            }
+            rotations += 1;
+            if rotations >= 3 {
+                break;
+            }
+            sleep(Duration::from_millis(300));
+        }
+        bail!("the phone kept rotating while reading the screen; hold it still or lock rotation")
+    }
+
+    /// Check orientation, parse elements and find the foreground app. `None`
+    /// means the phone turned between the screenshot and the tree.
+    fn finish_snapshot(&mut self, screenshot: md_device::DynamicImage, xml: &str) -> Result<Option<Snapshot>> {
+        let (w, h) = (screenshot.width() as f64, screenshot.height() as f64);
+        let landscape_dump = dump_is_landscape(xml, self.natural.0 > self.natural.1);
+        if landscape_dump.is_some_and(|l| l != (w > h)) {
+            return Ok(None);
+        }
+        self.info.width = w;
+        self.info.height = h;
+        let (elements, mut app) = parse_hierarchy(xml, w, h)?;
+        if app.is_empty() {
+            // The safety gate needs the foreground app even without a tree.
+            app = self
+                .shell("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'")
+                .ok()
+                .and_then(|out| focused_package(&out))
+                .unwrap_or_default();
+        }
+        Ok(Some(Snapshot { screenshot, elements, app }))
     }
 
     fn exec_out(&self, args: &[&str]) -> Result<Vec<u8>> {
@@ -170,12 +386,30 @@ impl AndroidDevice {
     }
 }
 
+impl Drop for AndroidDevice {
+    fn drop(&mut self) {
+        // Leave the helper running for the next run; only drop our port forward.
+        if let Some((_, port)) = &self.helper {
+            self.remove_forward(*port);
+        }
+    }
+}
+
 impl Device for AndroidDevice {
     fn info(&self) -> &DeviceInfo {
         &self.info
     }
 
     fn snapshot(&mut self) -> Result<Snapshot> {
+        if self.helper.is_some() {
+            match self.helper_snapshot() {
+                Ok(s) => return Ok(s),
+                Err(e) => {
+                    eprintln!("note: the mobiledive helper stopped answering ({e:#}); using adb instead");
+                    self.stop_helper();
+                }
+            }
+        }
         // The phone may rotate at any time. The screenshot and the UI dump must
         // be taken in the same orientation, and taps use that orientation's
         // coordinates, so take the size from each screenshot and retry if the
@@ -200,29 +434,26 @@ impl Device for AndroidDevice {
                 }
                 Err(e) => return Err(e),
             };
-            let (w, h) = (screenshot.width() as f64, screenshot.height() as f64);
-            let landscape_dump = dump_is_landscape(&xml, self.natural.0 > self.natural.1);
-            if landscape_dump.is_some_and(|l| l != (w > h)) {
-                sleep(Duration::from_millis(500));
-                continue;
+            if let Some(s) = self.finish_snapshot(screenshot, &xml)? {
+                return Ok(s);
             }
-            self.info.width = w;
-            self.info.height = h;
-            let (elements, mut app) = parse_hierarchy(&xml, w, h)?;
-            if app.is_empty() {
-                // The safety gate needs the foreground app even without a dump.
-                app = self
-                    .shell("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'")
-                    .ok()
-                    .and_then(|out| focused_package(&out))
-                    .unwrap_or_default();
-            }
-            return Ok(Snapshot { screenshot, elements, app });
+            sleep(Duration::from_millis(500));
         }
         bail!("the phone kept rotating while reading the screen; hold it still or lock rotation")
     }
 
     fn perform(&mut self, action: &Action) -> Result<()> {
+        if self.helper.is_some() {
+            match self.helper_perform(action) {
+                Ok(Ok(true)) => return Ok(()),
+                Ok(Ok(false)) => {} // not handled by the helper: use adb below
+                Ok(Err(e)) => return Err(e), // the action itself failed or was refused
+                Err(e) => {
+                    eprintln!("note: the mobiledive helper stopped answering ({e:#}); using adb instead");
+                    self.stop_helper();
+                }
+            }
+        }
         match action {
             Action::Tap { x, y } => {
                 self.shell(&format!("input tap {} {}", *x as i64, *y as i64))?;
@@ -262,6 +493,15 @@ impl Device for AndroidDevice {
                 let out = self.shell(&format!("monkey -p {app} -c android.intent.category.LAUNCHER 1"))?;
                 if out.contains("No activities found") {
                     bail!("no launchable activity in package {app}");
+                }
+                // Launching is asynchronous: wait (up to 3 s) until the app is in
+                // front, so the next screen read shows it rather than the old screen.
+                for _ in 0..30 {
+                    let focus = self.shell("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'").unwrap_or_default();
+                    if focused_package(&focus).as_deref() == Some(app.as_str()) {
+                        break;
+                    }
+                    sleep(Duration::from_millis(100));
                 }
             }
         }
@@ -501,6 +741,12 @@ mod tests {
         let pw = &els[3];
         assert!(pw.password && pw.focused);
         assert_eq!(pw.value, None, "password text must never be exposed");
+    }
+
+    #[test]
+    fn parses_forward_port() {
+        assert_eq!(helper::parse_forward_port("64056\n").unwrap(), 64056);
+        assert!(helper::parse_forward_port("error: device offline").is_err());
     }
 
     #[test]

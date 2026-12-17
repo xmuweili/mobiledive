@@ -54,7 +54,7 @@ model: anthropic:claude-opus-5-5 (effort medium)
 | Device | OS | Driver | Result |
 |---|---|---|---|
 | iPhone 15 Plus (USB-C) | iOS 27.2.1 | WebDriverAgent | ✅ Claude-driven run completed |
-| Pixel 7a (USB) | Android 17 | adb + uiautomator | ✅ Claude-driven run completed |
+| Pixel 7a (USB) | Android 17 | on-phone helper, or adb | ✅ Claude-driven run completed |
 | iPhone simulator | iOS 27.2 | WebDriverAgent | ✅ |
 | Android emulator | API 37 | adb | ✅ |
 
@@ -70,7 +70,8 @@ export PATH="$PWD/target/release:$PATH"
 
 **2. Connect a phone.** Use a test phone, not your personal one.
 
-- Android: turn on USB debugging and plug it in. [Android setup →](docs/setup-android.md)
+- Android: turn on USB debugging and plug it in, then optionally `mobiledive helper install`
+  for ~15× faster screen reads. [Android setup →](docs/setup-android.md)
 - iPhone: start WebDriverAgent from a Mac with Xcode. [iOS setup →](docs/setup-ios.md)
 
 ```bash
@@ -138,7 +139,8 @@ flowchart LR
 
 iOS doesn't let one app control another, so mobiledive drives iPhones the way UI tests do:
 from a Mac through Apple's XCUITest, using [WebDriverAgent](https://github.com/appium/WebDriverAgent).
-Android is driven over adb. See [docs/architecture.md](docs/architecture.md).
+Android is driven over adb, with an optional on-phone helper that keeps the screen reader running.
+See [docs/architecture.md](docs/architecture.md).
 
 ## Safety first
 
@@ -165,10 +167,19 @@ An agent that can tap anything needs firm limits:
 
 Each step prints how long it spent reading the screen and how long the model took.
 
+## Speed
+
+On a Pixel 7a, "open Settings and check the Android version" (5 steps) takes **11 s**,
+or **9 s with `--fast`**, down from 28 s in the first version. The
+[on-phone helper](docs/setup-android.md#make-it-fast-the-on-phone-helper-recommended) reads
+the screen in about 0.2 s instead of about 3 s, and actions wait for the screen to settle
+rather than sleeping for a fixed time. Next: streamed model replies and several actions per step.
+
 ## Roadmap
 
 - [x] **Phase 0:** CLI agent for Android (adb) and iOS (WebDriverAgent), safety gate, Claude + OpenAI-compatible models
-- [ ] **Speed:** an always-on screen reader on the phone, streamed model replies, several actions per step
+- [x] **Speed, part 1:** always-on Android screen reader (on-phone helper), parallel reads, settle waits
+- [ ] **Speed, part 2:** streamed model replies, several actions per step
 - [ ] **Phase 1, agent quality:** element re-check, settle detection, benchmark tasks on both platforms
 - [ ] **Phase 2, companion apps + voice:** talk, stop and confirm from the phone; MCP server
 - [ ] **Phase 3, Android without a computer:** the agent runs on the phone itself
