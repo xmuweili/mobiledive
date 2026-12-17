@@ -17,6 +17,9 @@ use md_device::{Action, Device, DeviceInfo, Element, Key, Platform, Rect, Snapsh
 
 pub struct AndroidDevice {
     adb: PathBuf,
+    /// Screen size in the display's natural orientation (`wm size`).
+    natural: (f64, f64),
+    /// `width`/`height` follow the current orientation, updated on each snapshot.
     info: DeviceInfo,
 }
 
@@ -80,6 +83,7 @@ impl AndroidDevice {
         };
         let mut dev = AndroidDevice {
             adb,
+            natural: (0.0, 0.0),
             info: DeviceInfo {
                 platform: Platform::Android,
                 id: serial.clone(),
@@ -90,6 +94,7 @@ impl AndroidDevice {
         };
         let size = dev.shell("wm size")?;
         let (w, h) = parse_wm_size(&size).ok_or_else(|| anyhow!("cannot read screen size from `wm size`: {size}"))?;
+        dev.natural = (w, h);
         dev.info.width = w;
         dev.info.height = h;
         let model = dev.shell("getprop ro.product.model").unwrap_or_default();
@@ -138,13 +143,16 @@ impl AndroidDevice {
             let out = self.exec_out(&[
                 "sh",
                 "-c",
-                "uiautomator dump /sdcard/mobiledive-ui.xml >/dev/null 2>&1; cat /sdcard/mobiledive-ui.xml; rm -f /sdcard/mobiledive-ui.xml",
+                "uiautomator dump /sdcard/mobiledive-ui.xml 2>&1 | grep -i error; cat /sdcard/mobiledive-ui.xml 2>/dev/null; rm -f /sdcard/mobiledive-ui.xml",
             ])?;
             let text = String::from_utf8_lossy(&out).to_string();
             if text.contains("<hierarchy") {
                 return Ok(text);
             }
             last = text;
+            if last.contains("idle state") {
+                break;
+            }
             sleep(Duration::from_millis(300 * (attempt + 1)));
         }
         bail!("uiautomator dump failed: {}", last.trim())
@@ -157,11 +165,44 @@ impl Device for AndroidDevice {
     }
 
     fn snapshot(&mut self) -> Result<Snapshot> {
-        let png = self.exec_out(&["screencap", "-p"])?;
-        let screenshot = md_device::image::load_from_memory(&png).context("decoding screencap PNG")?;
-        let xml = self.dump_ui()?;
-        let (elements, app) = parse_hierarchy(&xml, self.info.width, self.info.height)?;
-        Ok(Snapshot { screenshot, elements, app })
+        // The phone may rotate at any time. The screenshot and the UI dump must
+        // be taken in the same orientation, and taps use that orientation's
+        // coordinates, so take the size from each screenshot and retry if the
+        // phone turned between the two captures.
+        for _ in 0..3 {
+            let png = self.exec_out(&["screencap", "-p"])?;
+            let screenshot = md_device::image::load_from_memory(&png).context("decoding screencap PNG")?;
+            // A screen that never settles (animations, live counters) makes
+            // uiautomator refuse to dump it. Carry on with the screenshot alone:
+            // the model can still act by pixel position.
+            let xml = match self.dump_ui() {
+                Ok(xml) => xml,
+                Err(e) if e.to_string().contains("idle state") => {
+                    eprintln!("note: the screen never settled, so it has no element list ({e})");
+                    "<hierarchy></hierarchy>".to_string()
+                }
+                Err(e) => return Err(e),
+            };
+            let (w, h) = (screenshot.width() as f64, screenshot.height() as f64);
+            let landscape_dump = dump_is_landscape(&xml, self.natural.0 > self.natural.1);
+            if landscape_dump.is_some_and(|l| l != (w > h)) {
+                sleep(Duration::from_millis(500));
+                continue;
+            }
+            self.info.width = w;
+            self.info.height = h;
+            let (elements, mut app) = parse_hierarchy(&xml, w, h)?;
+            if app.is_empty() {
+                // The safety gate needs the foreground app even without a dump.
+                app = self
+                    .shell("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'")
+                    .ok()
+                    .and_then(|out| focused_package(&out))
+                    .unwrap_or_default();
+            }
+            return Ok(Snapshot { screenshot, elements, app });
+        }
+        bail!("the phone kept rotating while reading the screen; hold it still or lock rotation")
     }
 
     fn perform(&mut self, action: &Action) -> Result<()> {
@@ -242,6 +283,25 @@ fn parse_wm_size(out: &str) -> Option<(f64, f64)> {
         .or_else(|| out.lines().find(|l| l.contains("Physical size")))?;
     let (w, h) = line.rsplit(' ').next()?.trim().split_once('x')?;
     Some((w.parse().ok()?, h.parse().ok()?))
+}
+
+/// The package of the focused window in `dumpsys window` output.
+fn focused_package(out: &str) -> Option<String> {
+    out.lines().find_map(|l| {
+        let rest = l.split(" u0 ").nth(1).or_else(|| l.split(" u10 ").nth(1))?;
+        let pkg = rest.split('/').next()?.trim();
+        (!pkg.is_empty() && pkg.contains('.') && !pkg.contains(' ')).then(|| pkg.to_string())
+    })
+}
+
+/// Whether the UI dump was taken in landscape, from its `rotation` attribute
+/// (quarter turns from the display's natural orientation). `None` if absent.
+fn dump_is_landscape(xml: &str, natural_landscape: bool) -> Option<bool> {
+    let start = xml.find("<hierarchy")?;
+    let tag = &xml[start..start + xml[start..].find('>')?];
+    let r = tag.split("rotation=\"").nth(1)?.split('"').next()?;
+    let quarter_turns: u32 = r.parse().ok()?;
+    Some(natural_landscape != (quarter_turns % 2 == 1))
 }
 
 fn parse_bounds(b: &str) -> Option<Rect> {
@@ -410,6 +470,23 @@ mod tests {
         let pw = &els[3];
         assert!(pw.password && pw.focused);
         assert_eq!(pw.value, None, "password text must never be exposed");
+    }
+
+    #[test]
+    fn reads_focused_package() {
+        let out = "  mCurrentFocus=Window{766251a u0 com.android.settings/com.android.settings.SubSettings}\n  mFocusedApp=ActivityRecord{209031644 u0 com.android.settings/.SubSettings t919}";
+        assert_eq!(focused_package(out).as_deref(), Some("com.android.settings"));
+        assert_eq!(focused_package("  mCurrentFocus=null"), None);
+    }
+
+    #[test]
+    fn detects_dump_orientation() {
+        let portrait = r#"<?xml version='1.0'?><hierarchy rotation="0"><node/></hierarchy>"#;
+        let turned = r#"<?xml version='1.0'?><hierarchy rotation="1"><node/></hierarchy>"#;
+        assert_eq!(dump_is_landscape(portrait, false), Some(false));
+        assert_eq!(dump_is_landscape(turned, false), Some(true));
+        assert_eq!(dump_is_landscape(turned, true), Some(false));
+        assert_eq!(dump_is_landscape("<hierarchy><node/></hierarchy>", false), None);
     }
 
     #[test]
