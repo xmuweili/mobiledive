@@ -160,17 +160,28 @@ An agent that can tap anything needs firm limits:
 
 | Provider | Example |
 |---|---|
-| Claude (default) | `mobiledive run "…"` (uses `claude-opus-5-5`) |
-| Claude, faster | `mobiledive run --effort low --fast "…"` (fast mode costs more per token) |
+| Claude (default) | `mobiledive run "…"` (uses `claude-haiku-5-5`: fast and low-cost) |
+| Claude, strongest | `mobiledive run --model claude-opus-5-5 "…"` (add `--fast` for faster output at a higher price) |
 | OpenAI-compatible | `mobiledive run --provider openai --model <model> "…"` |
 | Local (Ollama, LM Studio) | `mobiledive run --provider openai --base-url http://localhost:11434/v1 --model <model> "…"` |
+
+Measured on a Pixel 7a with two tasks (check the Android version in Settings; open the
+Clock app's stopwatch tab). All three models finished both tasks correctly:
+
+| Model | Settings task | Clock task | Model time per step | Price (input / output, per 1M tokens) |
+|---|---|---|---|---|
+| **Haiku 5.5** (default) | 10.9 s | 3.4 s | ~0.9 s | $0.10 / $0.50 |
+| Opus 5.5 | 16.1 s | 5.8 s | ~1.2 s | $4 / $20 |
+| Sonnet 5.5 | 59.3 s | 9.4 s | ~4–6 s | $2 / $10 |
+
+For long or tricky tasks, try Opus.
 
 Each step prints how long it spent reading the screen and how long the model took.
 
 ## Speed
 
-On a Pixel 7a, "open Settings and check the Android version" (5 steps) takes **11 s**,
-or **9 s with `--fast`**, down from 28 s in the first version. The
+On a Pixel 7a, "open Settings and check the Android version" takes **11 s** with the
+default Haiku 5.5, down from 28 s in the first version. The
 [on-phone helper](docs/setup-android.md#make-it-fast-the-on-phone-helper-recommended) reads
 the screen in about 0.2 s instead of about 3 s, and actions wait for the screen to settle
 rather than sleeping for a fixed time. Next: streamed model replies and several actions per step.

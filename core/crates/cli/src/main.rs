@@ -55,7 +55,7 @@ enum Cmd {
         /// Model provider.
         #[arg(long, value_enum, default_value_t = ProviderKind::Anthropic)]
         provider: ProviderKind,
-        /// Model id (anthropic default: claude-opus-5-5; required for openai).
+        /// Model id (anthropic default: claude-haiku-5-5; e.g. claude-opus-5-5 for hard tasks; required for openai).
         #[arg(long, env = "MOBILEDIVE_MODEL")]
         model: Option<String>,
         /// API base URL (OpenAI-compatible servers, proxies).
@@ -64,7 +64,7 @@ enum Cmd {
         /// Claude effort: low, medium, high, xhigh, max.
         #[arg(long, default_value = "medium")]
         effort: String,
-        /// Claude fast mode: faster output at a higher price (Claude Opus 5.5).
+        /// Claude fast mode: faster output at a higher price (with --model claude-opus-5-5).
         #[arg(long)]
         fast: bool,
         /// step: ask before every action. auto: ask only for risky ones. dry-run: show the first step only.
@@ -315,7 +315,7 @@ fn main() -> Result<()> {
                 bail!("say what you want done, e.g. mobiledive run \"turn on dark mode\"");
             }
             let model: Box<dyn Model> = match provider {
-                ProviderKind::Anthropic => Box::new(Anthropic::from_env(model.as_deref(), &effort, base_url.as_deref())?.fast(fast)),
+                ProviderKind::Anthropic => Box::new(Anthropic::from_env(model.as_deref(), &effort, base_url.as_deref())?.fast(fast)?),
                 ProviderKind::Openai => {
                     let m = model.context("--model is required with --provider openai")?;
                     Box::new(OpenAiCompatible::from_env(&m, base_url.as_deref())?)
