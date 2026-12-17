@@ -397,6 +397,8 @@ dependencies = [
  "anyhow",
  "md-device",
  "roxmltree",
+ "serde_json",
+ "ureq",
 ]
 
 [[package]]
