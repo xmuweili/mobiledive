@@ -34,6 +34,7 @@ const RISKY_WORDS: &[&str] = &[
 
 const MESSAGING_HINTS: &[&str] = &["sms", "mms", "messag", "mail", "chat", "whatsapp", "telegram", "signal", "slack", "discord", "wechat"];
 
+#[derive(Debug, Clone)]
 pub struct Gate {
     pub sensitive: Vec<String>,
     pub allowed_apps: Vec<String>,
